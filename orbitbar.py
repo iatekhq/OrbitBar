@@ -535,7 +535,11 @@ def is_overlay(h):
     if layered and (transparent or tool or topmost):
         return True
     cls = class_name(h).lower()
-    return any(k in cls for k in ("anno", "ink", "screenclipping", "overlay", "whiteboard"))
+    if any(k in cls for k in ("anno", "ink", "screenclipping", "overlay", "whiteboard", "vmuiframe")):
+        return True
+    # Snipping Tool's capture screen (VMUIFrame: topmost but not layered) froze the screen, the bar hid
+    # itself "for fullscreen" in the middle of the capture, and the snip came out wrong
+    return proc_name(window_pid(h)).lower() in ("snippingtool", "screenclippinghost")
 
 
 SHELL_CLASSES = {"SHELLDLL_DefView", "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow",
