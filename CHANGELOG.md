@@ -2,6 +2,10 @@
 
 Newest first. Each `## x.y.z` section becomes the notes of that GitHub release.
 
+## 5.7.7
+
+- Taking a screenshot with Snipping Tool no longer makes the bar hide as if a fullscreen app had opened
+
 ## 5.7.5
 
 - **License**: OrbitBar is licensed under the PolyForm Noncommercial License 1.0.0, plus a permission from IATEK to use the official builds anywhere, including at work. It's free to use, study and change for yourself or your class; selling it or putting it in a paid product isn't allowed. See *License* in the README

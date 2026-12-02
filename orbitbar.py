@@ -161,7 +161,7 @@ GITHUB_REPO = "iatekhq/OrbitBar"
 # "Like it? Buy me a coffee" in About OrbitBar (Buy Me a Coffee, Ko-fi, GitHub Sponsors, PayPal...).
 # Empty = the button isn't shown.
 SUPPORT_URL = "https://buymeacoffee.com/iatek"
-APP_VERSION = "5.7.5"
+APP_VERSION = "5.7.7"
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 STATE_PATH = os.path.join(CONFIG_DIR, "taskbar_state.json")
