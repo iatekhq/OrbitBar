@@ -145,7 +145,7 @@ from datetime import datetime, timedelta, timezone
 import psutil
 from PySide6.QtCore import (QEvent, QFileInfo, QFileSystemWatcher, QMimeData, QObject, QPoint, QPropertyAnimation, QRectF, QSize, Qt,
                             QThread, QTimer, Signal)
-from PySide6.QtGui import (QAction, QColor, QDrag, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen,
+from PySide6.QtGui import (QAction, QColor, QDrag, QFont, QFontMetricsF, QIcon, QImage, QPainter, QPainterPath, QPen,
                            QPixmap, QRegion)
 startup_mark("imports")
 from PySide6.QtWidgets import (
@@ -161,7 +161,7 @@ GITHUB_REPO = "iatekhq/OrbitBar"
 # "Like it? Buy me a coffee" in About OrbitBar (Buy Me a Coffee, Ko-fi, GitHub Sponsors, PayPal...).
 # Empty = the button isn't shown.
 SUPPORT_URL = "https://buymeacoffee.com/iatek"
-APP_VERSION = "5.7.7"
+APP_VERSION = "5.7.8"
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 STATE_PATH = os.path.join(CONFIG_DIR, "taskbar_state.json")
@@ -1995,6 +1995,86 @@ class AppButton(QWidget):
                     p.drawEllipse(QRectF(x0 + i * 6, y, 3.5, 3.5))
 
 
+class OverflowButton(QWidget):
+    """'+3' after the last app icon when the bar is too narrow for all of them (small laptops, 115 %+
+    scaling). Click it for a menu of the apps that didn't fit; it glows if one of them wants attention."""
+
+    def __init__(self, area):
+        super().__init__()
+        self.area, self.bar = area, area.bar
+        self.hover = False
+        self.setCursor(Qt.PointingHandCursor)
+        self.rescale()
+        self.hide()
+
+    def rescale(self):
+        px = int(self.bar.cfg.get("icon_size", 24))
+        self.setFixedSize(max(30, px + 8), px + 12)
+
+    def enterEvent(self, e):
+        self.hover = True
+        self.update()
+
+    def leaveEvent(self, e):
+        self.hover = False
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() in (Qt.LeftButton, Qt.RightButton):
+            self.open_menu()
+
+    def open_menu(self):
+        if self.bar.previews:
+            self.bar.previews.close_now()
+        m = QMenu(self)
+        for b in self.area.overflowed():
+            name = os.path.splitext(os.path.basename(b.path))[0] if b.path else "App"
+            if len(b.hwnds) > 1:
+                name += f"  ({len(b.hwnds)})"
+            if b.flash_t0 is not None:
+                name = "● " + name
+            icon = QIcon(b.pix) if b.pix else QIcon()
+            if len(b.hwnds) > 1:                                  # one entry per window
+                sub = m.addMenu(icon, name)
+                for h in b.hwnds:
+                    t = window_text(h)
+                    sub.addAction((t[:60] + "…") if len(t) > 60 else t).triggered.connect(
+                        lambda _=False, h=h: self.area.open_from_overflow(h))
+            else:
+                a = m.addAction(icon, name)
+                if b.hwnds:
+                    a.triggered.connect(lambda _=False, h=b.hwnds[0]: self.area.open_from_overflow(h))
+                else:                                             # pinned, not running: start it
+                    a.triggered.connect(b.launch)
+        pos = self.mapToGlobal(QPoint(self.width() // 2, 0))
+        m.exec(self.bar.popup_pos(m.sizeHint(), pos))
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = self.rect().adjusted(2, 2, -2, -2)
+        hidden = self.area.overflowed()
+        if self.hover:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(*T["hover"]))
+            p.drawRoundedRect(r, 10, 10)
+        if any(b.flash_t0 is not None for b in hidden):
+            glow = QColor(FLASH_COLOR)
+            glow.setAlphaF(0.45)
+            p.setPen(Qt.NoPen)
+            p.setBrush(glow)
+            p.drawRoundedRect(r, 10, 10)
+        p.setPen(QColor(TEXT))
+        f = p.font()
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(self.rect().adjusted(0, -1, 0, 0), Qt.AlignCenter, f"+{len(hidden)}")
+        if any(b.hwnds for b in hidden):                          # something running in there
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(DIM))
+            p.drawEllipse(QRectF(self.width() / 2 - 1.75, self.height() - 4, 3.5, 3.5))
+
+
 APP_MIME = "application/x-orbitbar-app"
 FLASH_COLOR = "#f59e0b"
 
@@ -2013,7 +2093,63 @@ class AppsArea(Pill):
         self.opened = []          # unpinned running apps, in the order they first appeared
         self.known = set()        # every window that has a button (window events check this first)
         self._pin_cache = None
+        self.limit = None         # most icons that fit (set by the bar's fit()); None = room for all
+        self.more = OverflowButton(self)
+        self.lay.addWidget(self.more)
         self.setAcceptDrops(True)
+
+    # ---- not enough room: show what fits, the rest goes behind the '+N' button
+    def visible_buttons(self):
+        return [b for b in self.buttons.values() if not b.isHidden()]
+
+    def overflowed(self):
+        return [b for b in self.buttons.values() if b.isHidden()]
+
+    def slot_width(self):
+        return int(self.bar.cfg.get("icon_size", 24)) + 16 + max(0, self.lay.spacing())
+
+    def set_limit(self, n):
+        n = None if n is None else max(1, int(n))
+        if n != self.limit:
+            self.limit = n
+        self.apply_limit()
+
+    def apply_limit(self):
+        """Pinned/opened order is kept; the app you're using (and any asking for attention) is swapped into
+        the last visible spots so it's never stuck in the menu."""
+        btns = list(self.buttons.values())
+        n = self.limit
+        if n is None or len(btns) <= n:
+            show = set(btns)
+        else:
+            show = btns[:n]
+            must = [b for b in btns[n:] if b.active or b.flash_t0 is not None][:n]
+            if must:
+                keep = [b for b in show if b.active or b.flash_t0 is not None]
+                spare = [b for b in reversed(show) if b not in keep]
+                for b in must:
+                    if not spare:
+                        break
+                    show.remove(spare.pop(0))
+                    show.append(b)
+            show = set(show)
+        changed = False
+        for b in btns:
+            if (b in show) == b.isHidden():
+                b.setVisible(b in show)
+                changed = True
+        extra = len(btns) - len(show)
+        if (extra > 0) != self.more.isVisible():
+            self.more.setVisible(extra > 0)
+            changed = True
+        self.more.update()
+        if changed:
+            self.updateGeometry()
+
+    def open_from_overflow(self, h):
+        activate_window(h)
+        self.set_foreground(h)                 # swaps it onto the bar right away
+        QTimer.singleShot(150, self.refresh)
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasFormat(APP_MIME):
@@ -2031,9 +2167,10 @@ class AppsArea(Pill):
 
     def slot_x(self, x):
         """Snap the drop marker to the gap between icons."""
-        edges = [b.geometry().left() for b in self.buttons.values()]
-        if self.buttons:
-            edges.append(list(self.buttons.values())[-1].geometry().right() + 1)
+        vis = self.visible_buttons()
+        edges = [b.geometry().left() for b in vis]
+        if vis:
+            edges.append(vis[-1].geometry().right() + 1)
         return min(edges, key=lambda ex: abs(ex - x)) if edges else x
 
     def dropEvent(self, e):
@@ -2045,8 +2182,14 @@ class AppsArea(Pill):
         if src is None:
             return
         others = [b for b in self.buttons.values() if b is not src]
-        idx = sum(1 for b in others if b.geometry().center().x() < x)
-        others.insert(idx, src)
+        vis = [b for b in others if not b.isHidden()]        # hidden (overflowed) icons have stale positions
+        idx = sum(1 for b in vis if b.geometry().center().x() < x)
+        if idx < len(vis):
+            others.insert(others.index(vis[idx]), src)
+        elif vis:
+            others.insert(others.index(vis[-1]) + 1, src)
+        else:
+            others.insert(0, src)
         pins = [b.path for b in others if (b.pinned or b is src) and b.path]
         e.acceptProposedAction()
         QTimer.singleShot(0, lambda: self.bar.set_pins(pins))
@@ -2081,6 +2224,8 @@ class AppsArea(Pill):
             if on != b.active:
                 b.active = on
                 b.update()
+        if self.limit is not None and any(b.active and b.isHidden() for b in self.buttons.values()):
+            self.apply_limit()                      # the app you switched to was in the '+N' menu
 
     # ---- apps asking for attention (Windows' FlashWindow: a new message, a finished download…)
     def flash(self, h):
@@ -2091,6 +2236,8 @@ class AppsArea(Pill):
                 if b.flash_t0 is None:
                     b.flash_t0 = time.monotonic()
                     b.update()
+                    if b.isHidden():
+                        self.apply_limit()
                     if not self.pulse.isActive():
                         self.pulse.start()
                 return
@@ -2103,6 +2250,8 @@ class AppsArea(Pill):
             if b.flash_t0 is not None:
                 b.update()
                 live = live or now - b.flash_t0 < self.PULSE_SECS + 0.2
+        if self.more.isVisible():
+            self.more.update()
         if not live:
             self.pulse.stop()                       # steady glow from here: no more redraws needed
 
@@ -2154,10 +2303,11 @@ class AppsArea(Pill):
                         self.lay.removeWidget(b)
                         self.lay.insertWidget(i, b)
                     if b.isHidden():
-                        b.show()
+                        b.show()                # explicit, so Qt's delayed auto-show can't undo apply_limit()
             finally:
                 self.setUpdatesEnabled(True)
             self.order = order
+            self.bar.fit_timer.start()          # an app opened or closed: re-check what fits
         known = set()
         for k, hw in groups.items():
             b = self.buttons[k]
@@ -2168,6 +2318,7 @@ class AppsArea(Pill):
                 b.update()
             known.update(hw)
         self.known = known
+        self.apply_limit()
         if self._pending_flash in known:
             h, self._pending_flash = self._pending_flash, None
             self.flash(h)
@@ -9650,6 +9801,7 @@ class Bar(QWidget):
                         slot.show()
             if self.study_chips:
                 self.study_chips.set_compact(False)
+            self.apps.set_limit(None)
             avail = self.width()
             if self.needed_width() <= avail:
                 return
@@ -9668,6 +9820,20 @@ class Bar(QWidget):
             if hidden and hidden != getattr(self, "_last_squeeze", None):
                 print(f"{datetime.now():%H:%M:%S} not enough room on the bar - tucked away: {', '.join(hidden)}")
             self._last_squeeze = hidden
+            over = self.needed_width() - avail
+            if over > 0:
+                # still too wide: the app icons are the last thing left. Show what fits, the rest go behind '+N'
+                a = self.apps
+                total = len(a.buttons)
+                fits = total - -(-(over + a.more.width() + a.lay.spacing()) // a.slot_width())   # ceil
+                a.set_limit(max(1, fits))
+                if a.limit is not None and a.limit < total:
+                    n = total - a.limit
+                    if n != getattr(self, "_last_overflow", 0):
+                        print(f"{datetime.now():%H:%M:%S} not enough room for every app icon - {n} in the +{n} menu")
+                    self._last_overflow = n
+            else:
+                self._last_overflow = 0
         finally:
             self.setUpdatesEnabled(True)
             self._fitting = False
@@ -10559,6 +10725,8 @@ class Bar(QWidget):
         if "icon_size" in changed:
             for b in self.apps.buttons.values():
                 b.set_icon_size(int(cfg.get("icon_size", 24)))
+            self.apps.more.rescale()
+            self.fit_timer.start()
         if "autohide" in changed:
             self.set_autohide(bool(cfg.get("autohide")))
         elif changed & {"position", "height", "margin", "radius", "icon_size"}:
